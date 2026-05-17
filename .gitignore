@@ -1,0 +1,6 @@
+node_modules/
+playwright-report/
+e2e-results/
+dist/
+.env.e2e
+.DS_Store

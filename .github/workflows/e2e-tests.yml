@@ -1,0 +1,143 @@
+name: E2E Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: 'Base URL to run tests against'
+        required: false
+        default: 'https://business.almosafer.com'
+      project:
+        description: 'Playwright project'
+        required: false
+        default: 'chromium'
+        type: choice
+        options:
+          - chromium
+          - firefox
+          - mobile-chrome
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  e2e:
+    name: Playwright E2E Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps ${{ github.event.inputs.project || 'chromium' }}
+
+      - name: Run E2E tests
+        id: e2e
+        run: npx playwright test --project=${{ github.event.inputs.project || 'chromium' }}
+        env:
+          CI: true
+          BASE_URL: ${{ github.event.inputs.base_url || 'https://business.almosafer.com' }}
+          B2B_E2E_USER_EMAIL: ${{ secrets.B2B_E2E_USER_EMAIL }}
+          B2B_E2E_USER_PASSWORD: ${{ secrets.B2B_E2E_USER_PASSWORD }}
+
+      - name: Upload Playwright HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-${{ github.run_id }}
+          path: playwright-report/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload e2e-results (screenshots, traces, videos)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-results-${{ github.run_id }}
+          path: e2e-results/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Post E2E summary on PR
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const marker = '<!-- playwright-e2e-report -->';
+            const outcome = '${{ steps.e2e.outcome }}';
+            const runId = '${{ github.run_id }}';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const artifactsUrl = `${runUrl}#artifacts`;
+            const prNumber = context.payload.pull_request.number;
+
+            const resultLabel =
+              outcome === 'success'
+                ? 'Passed'
+                : outcome === 'failure'
+                  ? 'Failed'
+                  : outcome;
+
+            const body = [
+              marker,
+              '',
+              '### Playwright E2E (chromium)',
+              '',
+              '| | |',
+              '|---|---|',
+              `| **Result** | **${resultLabel}** (\`${outcome}\`) |`,
+              `| **Commit** | \`${context.sha.slice(0, 7)}\` |`,
+              `| **Workflow** | [Open run](${runUrl}) |`,
+              `| **Artifacts** | [Download from this run](${artifactsUrl}) — \`playwright-report-${runId}\` (HTML report), \`e2e-results-${runId}\` (screenshots / traces / videos) |`,
+              '',
+              'Unzip `playwright-report-*`, open `index.html`, or run `npx playwright show-report <path-to-folder>`.',
+            ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+
+            const existing = comments.find(
+              (c) =>
+                c.body?.includes(marker) &&
+                c.user?.login === 'github-actions[bot]',
+            );
+
+            try {
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  comment_id: existing.id,
+                  body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: prNumber,
+                  body,
+                });
+              }
+            } catch (e) {
+              core.warning(`Could not post or update PR comment: ${e.message}`);
+            }
